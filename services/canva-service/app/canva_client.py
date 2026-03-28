@@ -4,9 +4,10 @@ import time
 from pathlib import Path
 
 import httpx
+from fastapi import Depends
 from pydantic import BaseModel
 
-from app.config import Settings
+from app.config import Settings, get_settings
 
 
 class CanvaTokens(BaseModel):
@@ -47,16 +48,15 @@ def save_tokens(settings: Settings, tokens: CanvaTokens) -> None:
 
 
 async def refresh_tokens(settings: Settings, tokens: CanvaTokens) -> CanvaTokens:
-    token_url = f"{settings.CANVA_API_BASE}/v1/oauth/token"
+    token_url = f"{settings.CANVA_API_BASE}/rest/v1/oauth/token"
 
     async with httpx.AsyncClient() as client:
         resp = await client.post(
             token_url,
+            auth=httpx.BasicAuth(settings.CANVA_CLIENT_ID, settings.CANVA_CLIENT_SECRET),
             data={
                 "grant_type": "refresh_token",
                 "refresh_token": tokens.refresh_token,
-                "client_id": settings.CANVA_CLIENT_ID,
-                "client_secret": settings.CANVA_CLIENT_SECRET,
             },
         )
         resp.raise_for_status()
@@ -89,3 +89,40 @@ async def get_access_token(settings: Settings) -> str:
 def _compute_expires_at(expires_in_seconds: int) -> int:
     """Return epoch-millisecond expiry from an ``expires_in`` value in seconds."""
     return int((time.time() + expires_in_seconds) * 1000)
+
+
+class CanvaAPI:
+    """Thin wrapper around the Canva Connect REST API."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._base = f"{settings.CANVA_API_BASE}/rest/v1"
+
+    async def _headers(self) -> dict[str, str]:
+        token = await get_access_token(self._settings)
+        return {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+
+    async def get(self, path: str, params: dict | None = None) -> httpx.Response:
+        headers = await self._headers()
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            return await client.get(
+                f"{self._base}{path}",
+                headers=headers,
+                params=params,
+            )
+
+    async def post(self, path: str, json: dict | None = None) -> httpx.Response:
+        headers = await self._headers()
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            return await client.post(
+                f"{self._base}{path}",
+                headers=headers,
+                json=json,
+            )
+
+
+def get_canva_api(settings: Settings = Depends(get_settings)) -> CanvaAPI:
+    return CanvaAPI(settings)

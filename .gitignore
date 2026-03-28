@@ -15,6 +15,9 @@ venv/
 # Environment
 .env
 
+# Seeded tokens (sensitive)
+tokens/
+
 # Logs
 *.log
 

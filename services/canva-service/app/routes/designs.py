@@ -1,178 +1,228 @@
+import asyncio
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.canva_client import CanvaNotAuthorizedError, get_access_token
+from app.canva_client import CanvaAPI, CanvaNotAuthorizedError, get_canva_api
 from app.config import Settings, get_settings
 from app.models import (
-    CreateCardRequest,
-    CreateCardResponse,
+    AutofillRequest,
+    AutofillResponse,
+    CreateDesignRequest,
+    CreateDesignResponse,
+    DesignSummary,
     ExportDesignRequest,
     ExportDesignResponse,
-    UpdateTextRequest,
-    UpdateTextResponse,
+    ListDesignsResponse,
 )
 
 router = APIRouter()
 
 
-async def _canva_headers(settings: Settings) -> dict[str, str]:
+def _safe_filename(raw: str) -> str:
+    """Sanitize an export filename to prevent path traversal."""
+    if ".." in raw or "/" in raw or "\\" in raw:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    name = raw.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    if not name.lower().endswith(".png"):
+        name = f"{name}.png"
+    return name
+
+
+# ---------- List designs ----------
+
+@router.get("", response_model=ListDesignsResponse)
+async def list_designs(
+    query: str | None = Query(default=None, max_length=255),
+    continuation: str | None = Query(default=None),
+    ownership: str | None = Query(default=None),
+    sort_by: str | None = Query(default=None),
+    limit: int | None = Query(default=None, ge=1, le=100),
+    api: CanvaAPI = Depends(get_canva_api),
+) -> ListDesignsResponse:
+    params: dict = {}
+    if query is not None:
+        params["query"] = query
+    if continuation is not None:
+        params["continuation"] = continuation
+    if ownership is not None:
+        params["ownership"] = ownership
+    if sort_by is not None:
+        params["sort_by"] = sort_by
+    if limit is not None:
+        params["limit"] = limit
+
     try:
-        token = await get_access_token(settings)
+        resp = await api.get("/designs", params=params or None)
     except CanvaNotAuthorizedError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
-    return {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    }
 
+    if resp.status_code != 200:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
 
-@router.post("/create-card", response_model=CreateCardResponse)
-async def create_card(
-    body: CreateCardRequest,
-    settings: Settings = Depends(get_settings),
-) -> CreateCardResponse:
-    headers = await _canva_headers(settings)
-    api_base = settings.CANVA_API_BASE
-
-    # 1. Duplicate the template to create a new design
-    async with httpx.AsyncClient() as client:
-        dup_resp = await client.post(
-            f"{api_base}/v1/designs",
-            headers=headers,
-            json={
-                "design_type": {"type": "preset", "name": "doc"},
-                "asset_id": body.template_id,
-                "title": body.title or "Untitled Card",
-            },
-        )
-        if dup_resp.status_code not in (200, 201):
-            raise HTTPException(
-                status_code=dup_resp.status_code,
-                detail=f"Failed to create design: {dup_resp.text}",
-            )
-        design = dup_resp.json()
-        design_id: str = design["design"]["id"]
-
-        # 2. Apply text variables via autofill
-        if body.variables:
-            af_resp = await client.post(
-                f"{api_base}/v1/autofills",
-                headers=headers,
-                json={
-                    "brand_template_id": body.template_id,
-                    "title": body.title or "Untitled Card",
-                    "data": {
-                        k: {"type": "text", "text": v}
-                        for k, v in body.variables.items()
-                    },
-                },
-            )
-            if af_resp.status_code not in (200, 201):
-                raise HTTPException(
-                    status_code=af_resp.status_code,
-                    detail=f"Autofill failed: {af_resp.text}",
-                )
-            autofill = af_resp.json()
-            design_id = autofill.get("job", {}).get("design_id", design_id)
-
-    preview_url = design.get("design", {}).get("thumbnail", {}).get("url")
-    return CreateCardResponse(
-        design_id=design_id,
-        preview_url=preview_url,
-        status="created",
+    data = resp.json()
+    items = [DesignSummary(**item) for item in data.get("items", [])]
+    return ListDesignsResponse(
+        items=items,
+        continuation=data.get("continuation"),
     )
 
 
-@router.post("/update-text", response_model=UpdateTextResponse)
-async def update_text(
-    body: UpdateTextRequest,
-    settings: Settings = Depends(get_settings),
-) -> UpdateTextResponse:
-    headers = await _canva_headers(settings)
-    api_base = settings.CANVA_API_BASE
+# ---------- Get a specific design ----------
 
-    async with httpx.AsyncClient() as client:
-        resp = await client.post(
-            f"{api_base}/v1/autofills",
-            headers=headers,
-            json={
-                "brand_template_id": body.design_id,
-                "data": {
-                    k: {"type": "text", "text": v}
-                    for k, v in body.variables.items()
-                },
-            },
-        )
-        if resp.status_code not in (200, 201):
-            raise HTTPException(
-                status_code=resp.status_code,
-                detail=f"Update text failed: {resp.text}",
-            )
+@router.get("/{design_id}", response_model=DesignSummary)
+async def get_design(
+    design_id: str,
+    api: CanvaAPI = Depends(get_canva_api),
+) -> DesignSummary:
+    try:
+        resp = await api.get(f"/designs/{design_id}")
+    except CanvaNotAuthorizedError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
 
-    return UpdateTextResponse(design_id=body.design_id, status="updated")
+    if resp.status_code != 200:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
 
+    design = resp.json().get("design", resp.json())
+    return DesignSummary(**design)
+
+
+# ---------- Create a new design ----------
+
+@router.post("", response_model=CreateDesignResponse)
+async def create_design(
+    body: CreateDesignRequest,
+    api: CanvaAPI = Depends(get_canva_api),
+) -> CreateDesignResponse:
+    payload: dict = {
+        "design_type": {"type": "preset", "name": body.design_type_name},
+        "title": body.title,
+    }
+    if body.asset_id is not None:
+        payload["asset_id"] = body.asset_id
+
+    try:
+        resp = await api.post("/designs", json=payload)
+    except CanvaNotAuthorizedError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    if resp.status_code not in (200, 201):
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+
+    data = resp.json()
+    design = data.get("design", data)
+    urls = design.get("urls", {})
+    return CreateDesignResponse(
+        design_id=design.get("id", design.get("design_id", "")),
+        edit_url=urls.get("edit_url"),
+        view_url=urls.get("view_url"),
+    )
+
+
+# ---------- Create design from brand template (autofill) ----------
+
+@router.post("/autofill", response_model=AutofillResponse)
+async def autofill_design(
+    body: AutofillRequest,
+    api: CanvaAPI = Depends(get_canva_api),
+) -> AutofillResponse:
+    payload: dict = {
+        "brand_template_id": body.brand_template_id,
+        "data": {
+            k: {"type": "text", "text": v}
+            for k, v in body.data.items()
+        },
+    }
+    if body.title is not None:
+        payload["title"] = body.title
+
+    try:
+        resp = await api.post("/autofills", json=payload)
+    except CanvaNotAuthorizedError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    if resp.status_code not in (200, 201):
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+
+    job = resp.json().get("job", {})
+    return AutofillResponse(
+        job_id=job.get("id", ""),
+        design_id=job.get("result", {}).get("design", {}).get("id"),
+        status=job.get("status", "in_progress"),
+    )
+
+
+# ---------- Export design as PNG ----------
 
 @router.post("/export", response_model=ExportDesignResponse)
 async def export_design(
     body: ExportDesignRequest,
+    api: CanvaAPI = Depends(get_canva_api),
     settings: Settings = Depends(get_settings),
 ) -> ExportDesignResponse:
-    headers = await _canva_headers(settings)
-    api_base = settings.CANVA_API_BASE
+    safe_name = _safe_filename(body.filename)
 
-    # 1. Request export from Canva
-    async with httpx.AsyncClient() as client:
-        export_resp = await client.post(
-            f"{api_base}/v1/exports",
-            headers=headers,
+    try:
+        resp = await api.post(
+            "/exports",
             json={
                 "design_id": body.design_id,
-                "format": {"type": body.format},
+                "format": {"type": "png"},
             },
         )
-        if export_resp.status_code not in (200, 201):
+    except CanvaNotAuthorizedError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    if resp.status_code not in (200, 201):
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+
+    export_id = resp.json()["job"]["id"]
+
+    # Poll until export is ready
+    download_url: str | None = None
+    for _ in range(30):
+        try:
+            poll = await api.get(f"/exports/{export_id}")
+        except CanvaNotAuthorizedError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+        if poll.status_code != 200:
             raise HTTPException(
-                status_code=export_resp.status_code,
-                detail=f"Export request failed: {export_resp.text}",
+                status_code=502,
+                detail=f"Export poll failed: {poll.text}",
             )
+        poll_data = poll.json()
+        status = poll_data["job"]["status"]
 
-        export_data = export_resp.json()
-        export_id = export_data["job"]["id"]
-
-        # 2. Poll until export is ready
-        download_url: str | None = None
-        for _ in range(30):
-            poll = await client.get(
-                f"{api_base}/v1/exports/{export_id}",
-                headers=headers,
+        if status == "success":
+            download_url = poll_data["job"]["urls"][0]
+            break
+        if status == "failed":
+            error = poll_data["job"].get("error", {})
+            raise HTTPException(
+                status_code=502,
+                detail=f"Canva export failed: {error.get('message', 'unknown error')}",
             )
-            poll.raise_for_status()
-            poll_data = poll.json()
-            if poll_data["job"]["status"] == "success":
-                download_url = poll_data["job"]["urls"][0]
-                break
-            if poll_data["job"]["status"] == "failed":
-                raise HTTPException(status_code=502, detail="Canva export failed")
-            import asyncio
-            await asyncio.sleep(2)
+        await asyncio.sleep(2)
 
-        if download_url is None:
-            raise HTTPException(status_code=504, detail="Export timed out")
+    if download_url is None:
+        raise HTTPException(status_code=504, detail="Export timed out")
 
-        # 3. Download and save
+    # Download the file
+    async with httpx.AsyncClient(timeout=60.0) as client:
         dl = await client.get(download_url)
         dl.raise_for_status()
 
     export_dir = Path(settings.EXPORT_DIR)
     export_dir.mkdir(parents=True, exist_ok=True)
-    out_path = export_dir / body.filename
+    out_path = export_dir / safe_name
     out_path.write_bytes(dl.content)
 
     return ExportDesignResponse(
         design_id=body.design_id,
-        format=body.format,
         path=str(out_path),
         status="exported",
     )

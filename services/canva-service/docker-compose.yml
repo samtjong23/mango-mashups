@@ -1,0 +1,29 @@
+services:
+  canva-service:
+    build:
+      context: .
+      target: base
+    ports:
+      - "4000:4000"
+    env_file:
+      - .env
+    volumes:
+      - canva-tokens:/var/lib/canva
+      - canva-exports:/workspace
+
+  test:
+    build:
+      context: .
+      target: test
+    profiles:
+      - test
+    env_file:
+      - .env
+    volumes:
+      # Mount seeded tokens (created by scripts/seed-tokens.sh)
+      - ./tokens:/var/lib/canva:ro
+      - canva-exports:/workspace
+
+volumes:
+  canva-tokens:
+  canva-exports:
