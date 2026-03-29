@@ -10,7 +10,7 @@ A FastAPI microservice that wraps the Canva Connect API for MangoCalf (OpenClaw 
 | `CANVA_CLIENT_SECRET` | Canva app client secret |
 | `CANVA_REDIRECT_URI` | OAuth callback URL (e.g. `http://localhost:4000/auth/callback`) |
 | `TOKEN_STORE_PATH` | Path for persisted tokens (default: `/var/lib/canva/tokens.json`) |
-| `EXPORT_DIR` | Directory for exported PNG files (default: `/workspace/cards`) |
+| `EXPORT_DIR` | Directory for exported PNG files (default: `/workspace`) |
 
 ## Quick Start
 
